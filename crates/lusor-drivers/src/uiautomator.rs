@@ -186,7 +186,7 @@ impl<'a> Iterator for TagScanner<'a> {
                 cursor += 1;
             }
             let name = &self.xml[name_start..cursor];
-            if !matches!(name, "display" | "window" | "hierarchy" | "node") {
+            if !matches!(name, "window" | "hierarchy" | "node") {
                 self.pos = cursor.max(start + 1);
                 continue;
             }
@@ -368,8 +368,7 @@ pub fn uiautomator_rotation(xml: &str) -> u32 {
 
 #[derive(Default)]
 struct WindowInfo<'a> {
-    id: Option<&'a str>,
-    display: usize,
+    parent: Option<usize>,
     active: bool,
     application: bool,
     layer: i64,
@@ -377,13 +376,12 @@ struct WindowInfo<'a> {
 }
 
 impl<'a> WindowInfo<'a> {
-    fn parse(raw: &'a str, display: usize) -> Self {
+    fn parse(raw: &'a str, parent: Option<usize>) -> Self {
         let mut window = Self {
-            display,
+            parent,
             ..Self::default()
         };
         visit_attributes(raw, |key, val| match key {
-            "id" => window.id = Some(val),
             "active" => window.active = val == "true",
             "type" => window.application = val == "TYPE_APPLICATION",
             "layer" => window.layer = val.parse().unwrap_or(0),
@@ -391,42 +389,31 @@ impl<'a> WindowInfo<'a> {
         });
         window
     }
-
-    /// Whether this is an open menu or similar popup that `active` put on top of itself.
-    fn is_popup_of(&self, active: &Self) -> bool {
-        self.application
-            && self.display == active.display
-            && self.layer > active.layer
-            && self.package == active.package
-    }
 }
 
 /// Selects the windows of a `uiautomator dump --windows` document to read, in document order:
-/// the active window and that app's own popups above it. The status bar, keyboard and other
-/// apps are left out.
+/// the active window and its own popups, such as an open menu.
 ///
 /// Android lists a popup by itself and again nested in its parent window, before the parent's own
-/// hierarchy, so windows are tracked on a stack and a repeated window is read once.
+/// hierarchy. Only the nested copy proves which window owns it, so the other copy is left out, as
+/// are the status bar, the keyboard and other windows of the same app.
 ///
 /// Returns `None` for a plain dump, which has no `<window>` elements.
 fn select_windows(xml: &str) -> Option<Vec<bool>> {
     let mut windows: Vec<WindowInfo<'_>> = Vec::new();
     let mut open: Vec<usize> = Vec::new();
-    let mut display = 0usize;
     for token in TagScanner::new(xml) {
         match token.name {
             "window" if token.closing => {
                 open.pop();
             }
-            _ if token.closing => {}
-            "display" => display += 1,
             "window" => {
+                windows.push(WindowInfo::parse(token.attrs_raw, open.last().copied()));
                 if !token.self_closing {
-                    open.push(windows.len());
+                    open.push(windows.len() - 1);
                 }
-                windows.push(WindowInfo::parse(token.attrs_raw, display));
             }
-            "node" => {
+            "node" if !token.closing => {
                 let current = open.last().map(|&index| &mut windows[index]);
                 if let Some(window) = current.filter(|w| w.package.is_none()) {
                     window.package = RawNodeAttrs::parse(token.attrs_raw)
@@ -440,21 +427,17 @@ fn select_windows(xml: &str) -> Option<Vec<bool>> {
     if windows.is_empty() {
         return None;
     }
-    let active = windows.iter().find(|w| w.active && w.package.is_some());
-    Some(
-        windows
-            .iter()
-            .enumerate()
-            .map(|(index, window)| {
-                let repeated = window.id.is_some()
-                    && windows[..index]
-                        .iter()
-                        .any(|earlier| earlier.id == window.id);
-                !repeated
-                    && active.is_some_and(|a| std::ptr::eq(window, a) || window.is_popup_of(a))
-            })
-            .collect(),
-    )
+    let mut selected = vec![false; windows.len()];
+    if let Some(active) = windows.iter().position(|w| w.active && w.package.is_some()) {
+        for (index, window) in windows.iter().enumerate() {
+            selected[index] = index == active
+                || (window.parent == Some(active)
+                    && window.application
+                    && window.layer > windows[active].layer
+                    && window.package == windows[active].package);
+        }
+    }
+    Some(selected)
 }
 
 /// Whether a `uiautomator dump --windows` document includes an active window with content.
@@ -598,7 +581,7 @@ fn parse_uiautomator_internal(
             }
             continue;
         }
-        if open_windows.last() == Some(&false) || token.name == "display" {
+        if open_windows.last() == Some(&false) {
             continue;
         }
 
@@ -858,17 +841,28 @@ mod tests {
 
     const ACTIVE_APP: &str = r#"title="Maps" active="true" layer="1" type="TYPE_APPLICATION""#;
 
+    /// Nests `child` in the active window before the window's own hierarchy, as Android 16 does.
+    fn active_window_with(child: &str) -> String {
+        window_xml(ACTIVE_APP, "com.example.maps", "Hours").replacen(
+            "<hierarchy",
+            &format!("{child}<hierarchy"),
+            1,
+        )
+    }
+
     #[test]
-    fn keeps_open_menu_window_above_active_window() {
-        let xml = format!(
-            r#"<displays><display id="0">{}{}</display></displays>"#,
-            window_xml(
-                r#"title="Popup Window" active="false" layer="2" type="TYPE_APPLICATION""#,
-                "com.example.maps",
-                "Friday"
-            ),
-            window_xml(ACTIVE_APP, "com.example.maps", "Hours"),
+    fn reads_open_menu_nested_in_active_window_once() {
+        // Android 16 also lists the menu by itself.
+        let menu = window_xml(
+            r#"active="false" layer="2" type="TYPE_APPLICATION""#,
+            "com.example.maps",
+            "Friday",
         );
+        let xml = format!(
+            r#"<displays><display id="0">{menu}{}</display></displays>"#,
+            active_window_with(&menu)
+        );
+        assert!(has_active_window(&xml));
         assert_eq!(visible_texts(&xml), ["Friday", "Hours"]);
         let parsed = parse_uiautomator_hierarchy(&xml, Some(ScreenSize::new(1080, 2340)));
         assert_eq!(parsed.package_name.as_deref(), Some("com.example.maps"));
@@ -876,34 +870,10 @@ mod tests {
     }
 
     #[test]
-    fn reads_menu_also_nested_in_its_parent_window_once() {
-        // Android 16 lists an open menu by itself and again inside its parent window, before the
-        // parent's own hierarchy.
-        let menu = window_xml(
-            r#"id="7" active="false" layer="2" type="TYPE_APPLICATION""#,
-            "com.example.maps",
-            "Friday",
-        );
-        let parent = window_xml(
-            r#"id="8" active="true" layer="1" type="TYPE_APPLICATION""#,
-            "com.example.maps",
-            "Hours",
-        )
-        .replacen("<hierarchy", &format!("{menu}<hierarchy"), 1);
-        let xml = format!(r#"<displays><display id="0">{menu}{parent}</display></displays>"#);
-        assert!(has_active_window(&xml));
-        assert_eq!(visible_texts(&xml), ["Friday", "Hours"]);
-    }
-
-    #[test]
-    fn drops_windows_that_are_not_menus_of_the_active_app() {
+    fn drops_nested_windows_that_are_not_menus_of_the_active_app() {
         let cases = [
             (
                 r#"active="false" layer="4" type="TYPE_SYSTEM""#,
-                "com.example.maps",
-            ),
-            (
-                r#"active="false" layer="4" type="TYPE_INPUT_METHOD""#,
                 "com.example.maps",
             ),
             (
@@ -916,26 +886,29 @@ mod tests {
             ),
         ];
         for (attrs, package) in cases {
+            let child = window_xml(attrs, package, "Unwanted");
             let xml = format!(
-                r#"<displays><display id="0">{}{}</display></displays>"#,
-                window_xml(attrs, package, "Unwanted"),
-                window_xml(ACTIVE_APP, "com.example.maps", "Hours"),
+                r#"<displays><display id="0">{}</display></displays>"#,
+                active_window_with(&child)
             );
             assert_eq!(visible_texts(&xml), ["Hours"], "{attrs} {package}");
         }
     }
 
     #[test]
-    fn drops_windows_on_other_displays() {
-        let xml = format!(
-            r#"<displays><display id="0">{}</display><display id="2">{}</display></displays>"#,
-            window_xml(ACTIVE_APP, "com.example.maps", "Hours"),
-            window_xml(
-                r#"active="false" layer="9" type="TYPE_APPLICATION""#,
-                "com.example.maps",
-                "Unwanted"
-            ),
-        );
-        assert_eq!(visible_texts(&xml), ["Hours"]);
+    fn drops_windows_beside_the_active_window() {
+        // Another window of the same app, such as in split screen, and the keyboard.
+        for window_type in ["TYPE_APPLICATION", "TYPE_INPUT_METHOD"] {
+            let xml = format!(
+                r#"<displays><display id="0">{}{}</display></displays>"#,
+                window_xml(
+                    &format!(r#"active="false" layer="4" type="{window_type}""#),
+                    "com.example.maps",
+                    "Unwanted"
+                ),
+                window_xml(ACTIVE_APP, "com.example.maps", "Hours"),
+            );
+            assert_eq!(visible_texts(&xml), ["Hours"], "{window_type}");
+        }
     }
 }

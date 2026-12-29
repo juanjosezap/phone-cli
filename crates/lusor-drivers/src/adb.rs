@@ -3266,7 +3266,7 @@ exit 0"#,
             tmp.path(),
             r#"case "$*" in
 *"wm size"*) printf 'Physical size: 1080x2340\n' ;;
-*"--windows"*) printf '%s' '<displays><display id="0"><window active="false" layer="1" type="TYPE_APPLICATION"><hierarchy rotation="0"><node package="com.example" text="Friday" clickable="true" enabled="true" bounds="[48,200][528,320]" /></hierarchy></window><window active="true" layer="0" type="TYPE_APPLICATION"><hierarchy rotation="0"><node package="com.example" text="Hours" clickable="true" enabled="true" bounds="[48,900][528,1000]" /></hierarchy></window></display></displays>UI hierchary dumped to: /dev/tty' ;;
+*"--windows"*) printf '%s' '<displays><display id="0"><window active="true" layer="0" type="TYPE_APPLICATION"><window active="false" layer="1" type="TYPE_APPLICATION"><hierarchy rotation="0"><node package="com.example" text="Friday" clickable="true" enabled="true" bounds="[48,200][528,320]" /></hierarchy></window><hierarchy rotation="0"><node package="com.example" text="Hours" clickable="true" enabled="true" bounds="[48,900][528,1000]" /></hierarchy></window></display></displays>UI hierchary dumped to: /dev/tty' ;;
 *"uiautomator dump"*) printf '<hierarchy rotation="0"><node package="com.example" text="Hours" clickable="true" enabled="true" bounds="[48,900][528,1000]" /></hierarchy>' ;;
 esac
 exit 0"#,
