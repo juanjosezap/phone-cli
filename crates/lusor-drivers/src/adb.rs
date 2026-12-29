@@ -17,7 +17,7 @@ use lusor_format::{format_elements, FormatOptions, FormatResult, PressKey, Struc
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::uiautomator::{parse_uiautomator_hierarchy, ScreenSize};
+use crate::uiautomator::{has_active_window, parse_uiautomator_hierarchy, ScreenSize};
 
 const DEFAULT_ADB_TIMEOUT: Duration = Duration::from_secs(20);
 const FORM_FACTOR_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1460,19 +1460,26 @@ impl AdbClient {
 
     /// Dumps the raw Android accessibility hierarchy XML via `uiautomator dump`.
     ///
+    /// Asks for every window, because an open menu is a separate window that a plain dump leaves
+    /// out. Accepts a plain hierarchy from Android versions that ignore `--windows`, and falls
+    /// back to a plain file dump when the reply has no active window.
+    ///
     /// # Errors
     ///
     /// Returns an error if both `/dev/tty` streaming and fallback file dump fail.
     pub fn dump_ui_xml(&self) -> Result<String, AdbError> {
         let direct = self.run_raw(
-            &["exec-out", "uiautomator", "dump", "/dev/tty"],
-            "exec-out uiautomator dump",
+            &["exec-out", "uiautomator", "dump", "--windows", "/dev/tty"],
+            "exec-out uiautomator dump --windows",
         )?;
         let direct_text = String::from_utf8_lossy(&direct.stdout);
         if let (Some(start), Some(end)) = (direct_text.find('<'), direct_text.rfind("</hierarchy>"))
         {
             if start < end {
-                return Ok(direct_text[start..end + "</hierarchy>".len()].to_string());
+                let xml = &direct_text[start..end + "</hierarchy>".len()];
+                if !xml.contains("<window ") || has_active_window(xml) {
+                    return Ok(xml.to_string());
+                }
             }
         }
 
@@ -3246,6 +3253,65 @@ exit 0"#,
             !calls.contains("cmd clipboard set-text"),
             "doctor probe must never mutate the device clipboard: {calls}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_ui_lists_open_menu_options() {
+        let _guard = STUB_ADB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let stub = write_stub_adb(
+            tmp.path(),
+            r#"case "$*" in
+*"wm size"*) printf 'Physical size: 1080x2340\n' ;;
+*"--windows"*) printf '%s' '<displays><display id="0"><window active="false" layer="1" type="TYPE_APPLICATION"><hierarchy rotation="0"><node package="com.example" text="Friday" clickable="true" enabled="true" bounds="[48,200][528,320]" /></hierarchy></window><window active="true" layer="0" type="TYPE_APPLICATION"><hierarchy rotation="0"><node package="com.example" text="Hours" clickable="true" enabled="true" bounds="[48,900][528,1000]" /></hierarchy></window></display></displays>UI hierchary dumped to: /dev/tty' ;;
+*"uiautomator dump"*) printf '<hierarchy rotation="0"><node package="com.example" text="Hours" clickable="true" enabled="true" bounds="[48,900][528,1000]" /></hierarchy>' ;;
+esac
+exit 0"#,
+        );
+        let client = AdbClient::new("emulator-5554").with_adb_path(stub.display().to_string());
+        let capture = client.capture_ui().expect("capture");
+        let texts: Vec<_> = capture
+            .nodes
+            .iter()
+            .filter_map(|n| n.text.as_deref())
+            .collect();
+        assert_eq!(texts, ["Friday", "Hours"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_ui_falls_back_when_window_dump_has_no_active_window() {
+        let _guard = STUB_ADB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for window_dump in [
+            "ERROR: unknown option",
+            r#"<displays><display id="0"><window active="false" layer="1" type="TYPE_SYSTEM"><hierarchy rotation="0"><node package="com.android.systemui" text="Clock" bounds="[0,0][90,90]" /></hierarchy></window></display></displays>"#,
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let stub = write_stub_adb(
+                tmp.path(),
+                &format!(
+                    r#"case "$*" in
+*"wm size"*) printf 'Physical size: 1080x2340\n' ;;
+*"--windows"*) printf '%s' '{window_dump}' ;;
+*"exec-out cat"*) printf '<hierarchy rotation="0"><node package="com.example" text="Hours" clickable="true" enabled="true" bounds="[48,900][528,1000]" /></hierarchy>' ;;
+esac
+exit 0"#
+                ),
+            );
+            let client = AdbClient::new("emulator-5554").with_adb_path(stub.display().to_string());
+            let capture = client.capture_ui().expect("capture");
+            let texts: Vec<_> = capture
+                .nodes
+                .iter()
+                .filter_map(|n| n.text.as_deref())
+                .collect();
+            assert_eq!(texts, ["Hours"], "{window_dump}");
+        }
     }
 
     #[cfg(unix)]
