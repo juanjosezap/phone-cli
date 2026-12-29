@@ -32,7 +32,7 @@ use lusor_drivers::adb::{
     is_android_permission_prompt, parse_foreground_activity, parse_foreground_package,
     parse_pm_path_installed, parse_pm_uninstall_succeeded, validate_open_url,
     validate_package_name, validate_text, AdbConnection, AdbDevice, AdbDeviceState, DeviceOs,
-    FormFactor, ANDROID_FOREGROUND_COMMAND,
+    FormFactor, ANDROID_FOREGROUND_COMMAND, MAX_INPUT_TEXT_CHARS,
 };
 use lusor_drivers::interact::{InteractElement, RawScreen};
 use lusor_drivers::uiautomator::{parse_uiautomator_hierarchy, ScreenSize};
@@ -3421,8 +3421,11 @@ impl DirectAdbSession {
     /// Returns [`DirectAdbError`] if text validation or shell fails.
     pub fn text(&mut self, text: &str) -> Result<(), DirectAdbError> {
         validate_text(text).map_err(|err| DirectAdbError::InvalidInput(err.to_string()))?;
-        let escaped = escape_android_input_text(text);
-        let _ = self.shell(&format!("input text {}", single_quote_sh(&escaped)))?;
+        let chars: Vec<char> = text.chars().collect();
+        for piece in chars.chunks(MAX_INPUT_TEXT_CHARS) {
+            let escaped = escape_android_input_text(&piece.iter().collect::<String>());
+            let _ = self.shell(&format!("input text {}", single_quote_sh(&escaped)))?;
+        }
         Ok(())
     }
 
@@ -4515,6 +4518,36 @@ mod tests {
 
         let dest = srv.join().expect("server join");
         assert_eq!(dest, "shell:getprop ro.product.model");
+    }
+
+    #[test]
+    fn direct_adb_types_long_text_in_short_calls() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_c = Arc::clone(&calls);
+        let (mut session, server) =
+            super::test_support::mock_shell_session("DIRECT", move |dest| {
+                calls_c.lock().expect("calls").push(dest.to_string());
+                Some(Vec::new())
+            });
+        let text = "x".repeat(2 * MAX_INPUT_TEXT_CHARS + 1);
+        session.text(&text).expect("type text");
+        drop(session);
+        server.join().expect("mock phone");
+
+        let calls = calls.lock().expect("calls").clone();
+        let typed: Vec<&str> = calls
+            .iter()
+            .map(|call| {
+                call.strip_prefix("shell:input text '")
+                    .and_then(|rest| rest.strip_suffix('\''))
+                    .expect("input text call")
+            })
+            .collect();
+        assert_eq!(typed.concat(), text);
+        assert!(
+            typed.iter().all(|t| t.len() <= MAX_INPUT_TEXT_CHARS),
+            "{typed:?}"
+        );
     }
 
     #[test]

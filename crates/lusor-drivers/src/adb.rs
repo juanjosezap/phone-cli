@@ -1027,28 +1027,30 @@ fn encode_adb_chunk(chunk: &str) -> String {
     out
 }
 
+/// Most characters typed by one `input text` call.
+///
+/// `input text` stamps every key when it starts, and Android silently drops keys older than about
+/// 10 seconds. A phone may type as few as 10 characters per second, so 50 leaves some margin.
+pub const MAX_INPUT_TEXT_CHARS: usize = 50;
+
 /// Encodes one ASCII line into `adb shell input text` argument chunks.
 ///
 /// Splits literal `%s` sequences across separate calls because Android's
-/// `input text` interprets `%s` as a space.
+/// `input text` interprets `%s` as a space, and keeps every call within
+/// [`MAX_INPUT_TEXT_CHARS`] so that long text is not dropped.
 #[must_use]
 pub fn encode_adb_text_args(text: &str) -> Vec<String> {
-    let parts: Vec<&str> = text.split("%s").collect();
-    parts
-        .iter()
-        .enumerate()
-        .map(|(idx, part)| {
-            let mut combined = String::new();
-            if idx > 0 {
-                combined.push('s');
-            }
-            combined.push_str(part);
-            if idx + 1 < parts.len() {
-                combined.push('%');
-            }
-            encode_adb_chunk(&combined)
-        })
-        .collect()
+    let mut pieces = Vec::new();
+    let mut piece = String::new();
+    for ch in text.chars() {
+        if piece.chars().count() == MAX_INPUT_TEXT_CHARS || (ch == 's' && piece.ends_with('%')) {
+            pieces.push(encode_adb_chunk(&piece));
+            piece.clear();
+        }
+        piece.push(ch);
+    }
+    pieces.push(encode_adb_chunk(&piece));
+    pieces
 }
 
 /// Maps a named key string to its Android `KeyEvent` keycode.
@@ -2873,6 +2875,33 @@ adb-R5CX123._adb-tls-connect._tcp device product:b0q model:Pixel_9 transport_id:
         assert_eq!(encode_adb_text_args("hello world"), vec!["hello%sworld"]);
         assert_eq!(encode_adb_text_args("a+b=c"), vec!["a\\+b\\=c"]);
         assert_eq!(encode_adb_text_args("100%safe"), vec!["100\\%", "safe"]);
+    }
+
+    #[test]
+    fn encodes_long_adb_text_in_short_complete_pieces() {
+        let text = format!("100%safe {}", "two words & 5% off, ".repeat(40));
+        let pieces = encode_adb_text_args(&text);
+        // What `input text` types for one piece: `%s` is a space, a backslash quotes the next char.
+        let typed = |piece: &str| {
+            let mut out = String::new();
+            let mut chars = piece.chars();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '%' if chars.as_str().starts_with('s') => {
+                        chars.next();
+                        out.push(' ');
+                    }
+                    '\\' => out.extend(chars.next()),
+                    _ => out.push(ch),
+                }
+            }
+            out
+        };
+        for piece in &pieces {
+            let len = typed(piece).chars().count();
+            assert!((1..=MAX_INPUT_TEXT_CHARS).contains(&len), "{len}: {piece}");
+        }
+        assert_eq!(pieces.iter().map(|p| typed(p)).collect::<String>(), text);
     }
 
     #[test]
