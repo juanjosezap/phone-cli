@@ -3141,6 +3141,34 @@ fn resolve_local_target(global: &GlobalOptions) -> Result<ResolvedLocalTarget, C
     Ok(target)
 }
 
+/// Opens the Android device named by `-d`, or explains why it is not usable.
+///
+/// Direct ADB lists a phone as `detected`, because USB enumeration alone does not prove that
+/// debugging is authorized. The handshake checks that later.
+pub(crate) fn explicit_android_target(
+    dev: &AdbDevice,
+    used_direct_adb: bool,
+) -> Result<ResolvedLocalTarget, CliError> {
+    let is_direct_detected = used_direct_adb && dev.state.as_str() == "detected";
+    if !dev.state.is_authorized() && !is_direct_detected {
+        return Err(CliError::runtime(
+            "device_unavailable",
+            format!(
+                "Android device \"{}\" is {}; {}",
+                dev.serial,
+                dev.state.as_str(),
+                dev.state
+                    .recovery_hint()
+                    .unwrap_or("unlock and authorize debugging on the phone")
+            ),
+        ));
+    }
+    Ok(ResolvedLocalTarget::Android {
+        serial: dev.serial.clone(),
+        direct_adb: used_direct_adb,
+    })
+}
+
 fn resolve_android_target(
     explicit: Option<&str>,
     prefer_direct_adb: bool,
@@ -3203,24 +3231,7 @@ fn resolve_android_target(
                 format!("Android device \"{serial}\" is not attached; run `phone devices`"),
             ));
         };
-        let is_direct_detected = used_direct && found.state.as_str() == "detected";
-        if !found.state.is_authorized() && !is_direct_detected {
-            return Err(CliError::runtime(
-                "device_unavailable",
-                format!(
-                    "Android device \"{serial}\" is {}; {}",
-                    found.state.as_str(),
-                    found
-                        .state
-                        .recovery_hint()
-                        .unwrap_or("unlock and authorize debugging on the phone")
-                ),
-            ));
-        }
-        return Ok(ResolvedLocalTarget::Android {
-            serial,
-            direct_adb: used_direct,
-        });
+        return explicit_android_target(found, used_direct);
     }
 
     if unified.is_empty() {
@@ -3670,23 +3681,7 @@ fn resolve_auto_target(
             return x86sim_target_from_info(sim);
         }
         if let Some(dev) = adb_list.iter().find(|d| d.serial == lookup_id) {
-            if !dev.state.is_authorized() {
-                return Err(CliError::runtime(
-                    "device_unavailable",
-                    format!(
-                        "Android device \"{}\" is {}; {}",
-                        dev.serial,
-                        dev.state.as_str(),
-                        dev.state
-                            .recovery_hint()
-                            .unwrap_or("unlock and authorize debugging on the phone")
-                    ),
-                ));
-            }
-            return Ok(ResolvedLocalTarget::Android {
-                serial: dev.serial.clone(),
-                direct_adb: used_direct_adb,
-            });
+            return explicit_android_target(dev, used_direct_adb);
         }
         if let Some(ep) = ready_wda
             .iter()

@@ -20893,6 +20893,51 @@ fn daemon_endpoint_change_invalidates_persisted_snapshot_and_bounds_resolver_tim
 }
 
 #[test]
+fn explicit_device_accepts_detected_phone_only_over_direct_adb() {
+    use crate::backend::{explicit_android_target, ResolvedLocalTarget};
+    use lusor_drivers::adb::{AdbConnection, AdbDevice, AdbDeviceState};
+
+    let phone = |state: AdbDeviceState| AdbDevice {
+        serial: "USB-1".to_string(),
+        state,
+        connection: AdbConnection::Usb,
+        model: None,
+        product: None,
+        device: None,
+        transport_id: None,
+        form_factor: None,
+        device_os: None,
+    };
+    let opened = |state: AdbDeviceState, direct: bool| match explicit_android_target(
+        &phone(state),
+        direct,
+    ) {
+        Ok(ResolvedLocalTarget::Android { serial, direct_adb }) => {
+            assert_eq!(serial, "USB-1");
+            Ok(direct_adb)
+        }
+        Ok(_) => panic!("expected an Android target"),
+        Err(err) => Err(err.code),
+    };
+
+    let detected = || AdbDeviceState::Other("detected".to_string());
+    assert_eq!(opened(detected(), true), Ok(true));
+    assert_eq!(opened(AdbDeviceState::Device, false), Ok(false));
+    assert_eq!(
+        opened(detected(), false),
+        Err("device_unavailable".to_string())
+    );
+    assert_eq!(
+        opened(AdbDeviceState::Unauthorized, true),
+        Err("device_unavailable".to_string())
+    );
+    assert_eq!(
+        opened(AdbDeviceState::Offline, false),
+        Err("device_unavailable".to_string())
+    );
+}
+
+#[test]
 fn resolve_auto_target_fast_path_selects_sole_detected_direct_adb_usb_phone() {
     use crate::backend::{try_resolve_auto_target_fast_path, ResolvedLocalTarget};
     use crate::wda::SimulatorDevice;
