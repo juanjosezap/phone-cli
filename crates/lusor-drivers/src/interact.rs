@@ -771,6 +771,14 @@ impl<B: InteractBackend> InteractEngine<B> {
         }
     }
 
+    /// Marks a snapshot kept from an earlier turn as unverified, as [`Self::restore_persisted`] does.
+    ///
+    /// Call this at the start of each turn when one engine outlives a single command, so the
+    /// screen is read again before a ref or selector from that snapshot is used.
+    pub fn begin_turn(&mut self) {
+        self.restored_unverified = self.active_snapshot.is_some();
+    }
+
     /// Invalidates the active snapshot without losing the monotonic `seq` floor.
     pub fn invalidate(&mut self) {
         self.active_snapshot = None;

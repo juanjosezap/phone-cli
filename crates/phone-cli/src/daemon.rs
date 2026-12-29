@@ -2855,6 +2855,9 @@ fn run_warm_session_actor(
             continue;
         }
 
+        // INVARIANT: each CLI command is its own turn. The screen can change between commands, so a
+        // snapshot kept in memory needs the same live check as one restored from disk.
+        session.engine.begin_turn();
         let response = execute_op_on_warm_session(&mut session, &msg.global, msg.op);
 
         let persisted = PersistedSession {

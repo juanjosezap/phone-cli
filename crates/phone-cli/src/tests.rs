@@ -16608,7 +16608,7 @@ mod daemon_and_android_dex_tests {
         }
 
         fn read_screen(&mut self) -> Result<RawScreen, String> {
-            let n = self.screen_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            self.screen_reads.fetch_add(1, Ordering::SeqCst);
             Ok(RawScreen {
                 size: Some(ScreenSize::new(1080, 2400)),
                 app: Some("com.android.settings".to_string()),
@@ -16616,7 +16616,7 @@ mod daemon_and_android_dex_tests {
                     InteractElement {
                         r#ref: None,
                         frame: [40, 120, 400, 100],
-                        text: Some(format!("Network #{n}")),
+                        text: Some("Network".to_string()),
                         desc: None,
                         id: Some("com.android.settings:id/network".to_string()),
                         class: "android.widget.Button".to_string(),
@@ -17151,6 +17151,185 @@ mod daemon_and_android_dex_tests {
         assert_eq!(sym_err.code, "unsafe_path");
     }
 
+    /// Fake phone whose "Pay later" button moves down and is replaced by "Pay now" once `moved` is set.
+    #[cfg(unix)]
+    struct ShiftingWarmPhone {
+        inner: FakeWarmPhone,
+        moved: Arc<AtomicBool>,
+    }
+
+    #[cfg(unix)]
+    impl InteractBackend for ShiftingWarmPhone {
+        fn platform(&self) -> Platform {
+            Platform::Android
+        }
+
+        fn read_screen(&mut self) -> Result<RawScreen, String> {
+            let button = |label: &str, y: i32| InteractElement {
+                r#ref: None,
+                frame: [40, y, 400, 100],
+                text: Some(label.to_string()),
+                desc: None,
+                id: None,
+                class: "android.widget.Button".to_string(),
+                value: None,
+                range: None,
+                checked: None,
+                selected: None,
+                disabled: None,
+                focused: None,
+            };
+            self.inner.screen_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(RawScreen {
+                size: Some(ScreenSize::new(1080, 2400)),
+                app: Some("com.example.shop".to_string()),
+                elements: if self.moved.load(Ordering::SeqCst) {
+                    vec![button("Pay now", 120), button("Pay later", 320)]
+                } else {
+                    vec![button("Pay later", 120)]
+                },
+                formatted: None,
+            })
+        }
+
+        fn tap(&mut self, point: Point) -> Result<(), String> {
+            self.inner.tap(point)
+        }
+
+        fn type_text(&mut self, text: &str, clear: bool) -> Result<(), String> {
+            self.inner.type_text(text, clear)
+        }
+
+        fn set_value(&mut self, frame: Frame, value: &str) -> Result<(), String> {
+            self.inner.set_value(frame, value)
+        }
+
+        fn swipe(&mut self, start: Point, end: Point, duration_ms: u32) -> Result<(), String> {
+            self.inner.swipe(start, end, duration_ms)
+        }
+
+        fn key(&mut self, key: Option<&str>, key_code: Option<u32>) -> Result<(), String> {
+            self.inner.key(key, key_code)
+        }
+
+        fn back(&mut self) -> Result<(), String> {
+            self.inner.back()
+        }
+
+        fn home(&mut self) -> Result<(), String> {
+            self.inner.home()
+        }
+
+        fn recent(&mut self) -> Result<(), String> {
+            self.inner.recent()
+        }
+
+        fn open_app(&mut self, app: &str, activity: Option<&str>) -> Result<(), String> {
+            self.inner.open_app(app, activity)
+        }
+    }
+
+    #[cfg(unix)]
+    impl WarmDeviceBackend for ShiftingWarmPhone {
+        fn driver_name(&self) -> &'static str {
+            self.inner.driver_name()
+        }
+
+        fn screenshot(&mut self) -> Result<Vec<u8>, CliError> {
+            self.inner.screenshot()
+        }
+    }
+
+    /// Snapshots a [`ShiftingWarmPhone`] through the daemon, optionally moves its button, then runs
+    /// `tap_args` as a separate CLI command. Returns the tap result and the actions the phone got.
+    #[cfg(unix)]
+    fn tap_through_daemon_after_snapshot(
+        move_button: bool,
+        tap_args: &[&str],
+    ) -> (Result<crate::output::CommandOutput, CliError>, Vec<String>) {
+        let _env_guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = TempDir::new().expect("tempdir");
+        let _restore = EnvRestore(vec![
+            (DAEMON_ENV, std::env::var_os(DAEMON_ENV)),
+            (LEASES_FILE_ENV, std::env::var_os(LEASES_FILE_ENV)),
+        ]);
+        std::env::remove_var(DAEMON_ENV);
+        std::env::set_var(LEASES_FILE_ENV, dir.path().join("leases.json"));
+
+        let sock_path = dir.path().join("run").join("shift.sock");
+        let actions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let moved = Arc::new(AtomicBool::new(false));
+        let (actions_c, moved_c) = (Arc::clone(&actions), Arc::clone(&moved));
+        let handle = spawn_in_process_daemon(DaemonServerConfig {
+            socket_path: sock_path.clone(),
+            idle_secs: 60,
+            sessions_dir: dir.path().join("sessions"),
+            opener: Some(Arc::new(move |_global: &GlobalOptions| {
+                Ok(OpenedWarmTarget {
+                    device_id: "emulator-5554".to_string(),
+                    platform: TargetPlatform::Android,
+                    endpoint_key: None,
+                    backend: BoxedWarmBackend::new(ShiftingWarmPhone {
+                        inner: FakeWarmPhone {
+                            actions: Arc::clone(&actions_c),
+                            screen_reads: Arc::new(AtomicUsize::new(0)),
+                        },
+                        moved: Arc::clone(&moved_c),
+                    }),
+                })
+            })),
+            resolver: Some(Arc::new(|_global: &GlobalOptions| {
+                Ok((TargetPlatform::Android, "emulator-5554".to_string(), None))
+            })),
+        })
+        .expect("start warm daemon");
+
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let run_cli = |args: &[&str]| {
+            let mut full: Vec<String> = vec!["--daemon-sock".into(), sock_str.clone()];
+            full.extend(args.iter().map(|a| (*a).to_string()));
+            let parsed = parse_args(&full).expect("parse args");
+            dispatch_command(&parsed.global, &parsed.command)
+        };
+
+        run_cli(&["snapshot"]).expect("snapshot");
+        moved.store(move_button, Ordering::SeqCst);
+        let result = run_cli(tap_args);
+        run_cli(&["daemon", "stop"]).expect("daemon stop");
+        handle.wait_for_exit().expect("daemon exited cleanly");
+        let recorded = actions.lock().expect("actions lock").clone();
+        (result, recorded)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_refuses_ref_from_earlier_command_when_screen_changed() {
+        let (result, actions) = tap_through_daemon_after_snapshot(true, &["tap", "e0"]);
+        assert_eq!(actions, Vec::<String>::new(), "nothing may be tapped");
+        let err = result.expect_err("stale ref expected");
+        assert_eq!(err.code, "stale_ref");
+        assert!(err.screen.is_some(), "stale_ref must carry fresh screen");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_selector_tap_uses_live_screen_not_earlier_command() {
+        let (result, actions) =
+            tap_through_daemon_after_snapshot(true, &["tap", "--text", "Pay later"]);
+        result.expect("tap by text");
+        assert_eq!(actions, vec!["tap:240,370".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_taps_ref_from_earlier_command_when_screen_is_unchanged() {
+        let (result, actions) = tap_through_daemon_after_snapshot(false, &["tap", "e0"]);
+        result.expect("tap by ref");
+        assert_eq!(actions, vec!["tap:240,170".to_string()]);
+    }
+
     #[cfg(unix)]
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -17211,9 +17390,9 @@ mod daemon_and_android_dex_tests {
         // 1. Snapshot over already-running daemon socket (without even needing --daemon).
         let snap1 = run_cli(&["snapshot", "--json"]).expect("snapshot 1");
         assert_eq!(snap1.json["seq"], 1);
-        assert!(snap1.text.contains("Network #1"));
+        assert!(snap1.text.contains("Network"));
 
-        // 2. Tap e0 uses warm cached snapshot seq=1 without re-opening the device!
+        // 2. Tap e0 rechecks the snapshot against the live screen without re-opening the device!
         let tap_out = run_cli(&["tap", "e0", "--json"]).expect("tap e0");
         assert_eq!(tap_out.json["action"], "tap");
         assert_eq!(tap_out.json["x"], 240);
@@ -18207,7 +18386,7 @@ mod daemon_and_android_dex_tests {
             },
         )
         .expect("initial snapshot with single device succeeds");
-        assert!(first.text.contains("Network #"));
+        assert!(first.text.contains("Network"));
 
         // Second device connects: explicit --session without --device must hit ambiguity check.
         ambiguous.store(true, Ordering::SeqCst);
@@ -18235,7 +18414,7 @@ mod daemon_and_android_dex_tests {
             },
         )
         .expect("pinned device succeeds");
-        assert!(pinned.text.contains("Network #"));
+        assert!(pinned.text.contains("Network"));
 
         handle.stop_and_join().expect("stop daemon");
     }
